@@ -1,6 +1,6 @@
 ---
 name: domain-modernization
-description: Mode 2 of legacy database modernization. It turns each new requirement (a Jira issue, Confluence page or pasted story) into a target PostgreSQL schema for a bounded context, grounded in the legacy baseline stored in .dbmod memory. It designs the DDD model, maps every column back to legacy (lineage), checks it against standards and the other contexts, and after approval generates Flyway migrations plus one-off legacy-to-new data migration scripts. Use it whenever the user brings a requirement, user story, epic or feature for the new application that needs data or tables, asks to design, extend or change the new schema or a bounded context, asks for a Flyway migration, asks how legacy data will move into the new tables, or wants to continue the modernization, even when they don't mention the legacy database.
+description: Mode 2 of legacy database modernization. It turns each new requirement (a Jira issue, Confluence page or pasted story) into a target PostgreSQL schema for a bounded context, grounded in the legacy baseline stored in .dbmod memory. It designs the DDD model, maps every column back to legacy (lineage), checks it against standards and the other contexts, and after approval generates Flyway migrations plus one-off legacy-to-new data migration scripts with reconciliation, a cutover kit (batched load, delta, timings, rollback, go/no-go) and security scripts. Use it whenever the user brings a requirement, user story, epic or feature for the new application that needs data or tables, asks to design, extend or change the new schema or a bounded context, asks for a Flyway migration, asks how legacy data will move into the new tables, or wants to continue the modernization, even when they don't mention the legacy database.
 ---
 
 # Domain modernization (Mode 2)
@@ -124,6 +124,15 @@ This re-runs the gates (lint, lineage, conflicts, approvals, business gate) and 
 - **A difference is not automatically a migration bug.** Sometimes legacy was wrong. Finance decides, never the migration team: record it with `reconcile_ruling.py add` (`new-correct` = legacy was wrong, the migrated value stands; `legacy-correct` = fix the mapping), for a stated reporting period. In a closed period the reported figure is not restated, so a disclosure is required. When finance says the parent is right (e.g. the invoice header) and the period is open, `--correct-with-line` adds a traced correcting line after the load (`03b_corrections.sql`), so the new system's invariant holds. When legacy stores refunds as positive amounts with a type flag, put the sign rule in the transform and in `reconcile_raw`. Regenerate the data migration afterwards; the rulings appear in `04_reconcile.sql` and `05_signoff.md`
 
 Fill in the REQ's **Schema changes** section.
+
+### 8b. Cutover (when the user plans go-live)
+The same folder holds the cutover kit; `CUTOVER.md` is the runbook (timeline, go/no-go list, rollback):
+- `03_load_batched.sql` instead of `03_load.sql` for large tables: commits every `data_migration.batch_size` rows and resumes after a failure
+- `06_delta.sql` catches up with legacy changes after the load (in the freeze window). Rows deleted in legacy are **reported, never deleted**: what a deletion means is the business's call
+- `07_timings.sql` compares step timings per rehearsal (`SET dbmod.rehearsal = 'R1';`) with `cutover_window_minutes`
+- `cutover_check.py --context <ctx>` prints GO / NO-GO from what `.dbmod` knows (accepted model, SME questions, waivers, inventory decisions, signed reconcile, runbook) and lists what people must confirm
+- Security: `00_prerequisites.sql` imports only the legacy columns the mapping uses (card numbers and other unused personal data never reach the new database); `91_grants.sql` keeps personal columns from the read-only role; `92_mask_test_copy.sql` masks test copies; `98_purge_id_maps.sql` removes the legacy keys after the retention period. A WARNING at generation means the legacy keys themselves are personal data
+- **Never run `99_rollback.sql`, `98_purge_id_maps.sql` or `92_mask_test_copy.sql` for the user, and never suggest skipping their guards.** They are deliberate, guarded steps for the people who own the databases
 
 ### 9. Close
 ```bash

@@ -5,7 +5,7 @@
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-13%2B-4169E1?logo=postgresql&logoColor=white)
 ![Claude Skills](https://img.shields.io/badge/Claude-Skills-D97757)
 
-**Three Claude skills that turn a legacy PostgreSQL database into a clean, domain-driven schema, one requirement at a time, with lineage, GDPR/PCI checks, business confirmation of legacy behaviour and role-based approval before any migration is written.**
+**Three Claude skills that turn a legacy database into a clean, domain-driven PostgreSQL schema, one requirement at a time, with lineage, GDPR/PCI checks, business confirmation of legacy behaviour, role-based approval, penny-level reconciliation and a rehearsed cutover.**
 
 ## The problem
 
@@ -19,6 +19,29 @@ These skills give Claude (and the team) a **persistent memory of the modernisati
 - nothing is written to `db/migration` until the **right people approve**: an architect, plus the data owner when the model holds money or personal data
 - **coverage** (the share of legacy columns mapped or deliberately retired) shows real progress
 - migrated money is **reconciled to the penny** against the raw legacy values, row by row, and the data owner signs it off
+- the **cutover is rehearsed, timed and reversible**, and personal data that the new system doesn't need never leaves legacy
+
+## What's new in v2.0
+
+The roadmap from the full review, in one release: what a real migration weekend needs, the security gaps, and what lives around the legacy tables.
+
+**Cutover kit** (per context, with a runbook):
+- **Batched, resumable load**: commits every 50 000 rows (configurable); after a failure, fix it and run again, and finished batches are skipped.
+- **Delta load**: catches up with rows added or changed in legacy after the first load. Rows deleted in legacy are reported, never deleted: what a deletion means is the business's call.
+- **Timed rehearsals**: every step logs its start and end; one query compares each rehearsal with the cutover window.
+- **Rollback** script (guarded), a `CUTOVER.md` runbook from T-14d to T+N, and **`cutover_check.py`**: GO / NO-GO from what the memory knows, plus the list people must confirm.
+
+**Security:**
+- **Only the columns the mapping uses cross over** from legacy. In the test, the card number, bank account and sort code columns never reach the new database.
+- **Legacy keys in the id maps** (which can be personal data) are flagged, locked away from PUBLIC, and purged after the retention period with a guarded script.
+- **Generated grants**: the read-only role can't select personal columns. **Masking script** for test copies (refuses to run outside a test environment).
+
+**Around the tables:**
+- **Business logic register**: read-only SQL finds triggers, functions, procedures and views with the tables they touch; the business adds reports, feeds, extracts and APIs. Each needs a decision before its context is accepted and before cutover. In the test it finds a trigger on payments that marks invoices paid: exactly the kind of rule a redesign silently loses.
+- **Legacy that isn't PostgreSQL**: catalog export queries for SQL Server and Oracle, their types recognised, and portable profiling SQL (`--dialect sqlserver|ansi`). The data migration goes through a PostgreSQL staging copy.
+
+**Not included:** native Oracle or SQL Server loading (use the staging copy), hashing legacy keys (they are restricted and purged instead), and compatibility views for old consumers (the register records a `compat-view` decision; the view itself is written by hand).
+
 ## What's new in v1.6
 
 The assessment now looks at the data, not just the structure. Until now it read the catalog only, so problems in the data itself showed up late, at precheck, after the target model was designed.
@@ -102,7 +125,8 @@ Jira / Confluence requirement ──► Mode 2 ─────┤ reads baseline
                                               │  role-based approval (accept_model --approved-by "Name:role")
                                               ▼
                      db/migration/V<ts>__<ctx>_<desc>.sql      (Flyway, immutable)
-                     db/data-migration/<ctx>/vNNN/00..05       (fdw → id maps → precheck → load → reconcile → sign-off)
+                     db/data-migration/<ctx>/vNNN/00..07, 9x  (fdw → id maps → precheck → load → reconcile → sign-off; delta, timings,
+                                                       grants, masking, purge, rollback; CUTOVER.md runbook)
 ```
 
 ## Example: what it finds in a typical legacy schema
@@ -132,7 +156,7 @@ customer: 8/12 target columns mapped explicitly · 25 legacy columns pending · 
 billing: 20/38 target columns mapped explicitly · 5 legacy columns pending · 0 error(s)
 ```
 
-The run ends with approved Flyway migrations and a six-step data migration (prerequisites, id maps, precheck, load, reconcile, data-owner sign-off) for each context. ERDs are generated as Mermaid diagrams, so they render directly on GitHub.
+The run ends with approved Flyway migrations and a six-step data migration (prerequisites, id maps, precheck, load, reconcile, data-owner sign-off) for each context, with a cutover kit (batched load, delta, timings, rollback, runbook, go/no-go) and security scripts. ERDs are generated as Mermaid diagrams, so they render directly on GitHub.
 
 ## Quick start
 
@@ -170,6 +194,9 @@ Both run in GitHub Actions on every push. All fixtures are synthetic.
 | Approvals | architect always; data owner for money and personal/financial data; security for credentials and special-category data; one person per role | standards → approvals |
 | Business gate | legacy domains confirmed and SME questions answered (or waived under an accepted ADR) before acceptance | standards → business_gate |
 | Waivers | review date on every waiver (default 90 days); overdue waivers fail validation and block acceptance | standards → business_gate.waiver_review_days |
+| Cutover | batched resumable load, delta (deletions reported, not applied), timed rehearsals, guarded rollback, runbook, go/no-go | standards → data_migration.batch_size, cutover_window_minutes; `cutover_check.py` |
+| Legacy security | only used columns imported; id maps restricted and purged; read-only role without PII; masking for test copies | standards → data_migration.foreign_columns, security |
+| Logic & consumers | triggers, procedures, jobs, views, reports, feeds: each needs a decision before acceptance and cutover | `inventory.py`, standards → business_gate.require_inventory_decisions |
 | Data profiling | read-only SQL the user runs; orphans, duplicates, placeholder dates, code variants, text dates, empty columns, extra decimals become findings and SME questions | standards → profiling; `profile_data.py` |
 | Reconcile | money compared to 2 dp (or per currency): raw vs converted vs target totals, per row via the id maps, per parent, month and currency, NULLs that became values, invariants across tables; data owner signs `05_signoff.md` | standards → data_migration.reconcile; mapping → reconcile_raw, reconcile_invariants |
 | Finance rulings | finance decides which value is correct per difference, for a reporting period; closed periods need a disclosure; open periods can get a traced correcting line | `reconcile_ruling.py`, standards → reconcile.ruling_roles |
@@ -181,9 +208,10 @@ Edit `.dbmod/standards.json` in your repo to change these, and record the reason
 ## Package layout
 ```
 schema-memory/          SKILL.md, scripts/ (init, status, query, record, validate), references/memory-spec.md, templates/
-legacy-assessment/      SKILL.md, scripts/ (ingest, analyze, profile_data, domains, erd, report, review), references/
+legacy-assessment/      SKILL.md, scripts/ (ingest, analyze, profile_data, inventory, domains, erd, report, review), references/
 domain-modernization/   SKILL.md, scripts/ (context_tool, model_lint, lineage_check, check_conflicts,
-                        generate_migration, accept_model, generate_data_migration, reconcile_ruling, render_erd),
+                        generate_migration, accept_model, generate_data_migration, cutover_kit, cutover_check,
+                        reconcile_ruling, render_erd),
                         references/ (+ examples/)
 tests/                  synthetic legacy fixtures, run_e2e.sh (all scripts), run_pg_test.sh (live PostgreSQL)
 tools/sync_common.py    keeps the shared _dbmod.py identical in all three skills

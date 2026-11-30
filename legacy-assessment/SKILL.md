@@ -71,6 +71,22 @@ python3 $LA/build_report.py --root <repo>     # section 12 "Data profile" + SME 
 - Data findings (`DP-0001`…, rules `LA-DAT-*`) become SME questions on their tables, so they join the business gate: a context cannot be accepted while questions on its legacy tables are open. Settle one with `review.py finding DP-0003 accepted-risk --note "..."`, or answer its SME question.
 - Use the findings when mapping in Mode 2: placeholder dates → NULL in the transform, case variants → `upper(btrim(...))`, orphans → a `filter` plus an ADR, extra decimals → the rounding rule finance agreed (`data_migration.reconcile.rounding`).
 
+### 3c. Business logic and downstream consumers
+A schema can be redesigned perfectly and still break the business: triggers, procedures, jobs and views hold rules (balances, statuses), and other systems (reports, finance feeds, partner extracts, BI, APIs) read the legacy tables.
+```bash
+python3 $LA/inventory.py --root <repo> plan        # read-only SQL listing triggers, functions, procedures, views + their tables
+#   the user runs: psql "<legacy connection>" -q --csv -f .dbmod/legacy/inventory/extract_logic.sql > logic.csv
+python3 $LA/inventory.py --root <repo> ingest --file logic.csv
+python3 $LA/inventory.py --root <repo> add --kind feed --name "Nightly GL export" --tables inv_hdr,pymt --owner "Finance ops"
+python3 $LA/inventory.py --root <repo> decide INV-0002 --decision move-to-app --by "Name:role" --note "..."
+```
+Consumers are not in the database: ask the user who reads these tables (reports, feeds, extracts, BI, APIs) and add them. Scheduled jobs outside the database (OS cron, an external scheduler) too. Every item needs a decision (logic: `move-to-app`, `keep-in-db`, `replace`, `retire`; consumers: `repoint`, `compat-view`, `rebuild`, `retire`) before a context on its tables can be accepted (`business_gate.require_inventory_decisions`) and before cutover.
+
+### Legacy that isn't PostgreSQL
+- Catalog: export it as CSV with the column names in `references/ingestion-guide.md` (queries for SQL Server and Oracle are there); SQL Server and Oracle types are recognised.
+- Profiling: `profile_data.py plan --dialect sqlserver` or `--dialect ansi` (Oracle, DB2, others) writes one portable SELECT; the user exports its result as CSV with a header. It covers everything except text dates that don't parse.
+- Data migration: through a PostgreSQL staging copy (see domain-modernization `references/migration-guide.md`). Say plainly that native Oracle / SQL Server loading is not built in.
+
 ### 4. Review loop with the user
 Present the first results before you write any narrative:
 - the candidate domains (tables, hubs, retire candidates)

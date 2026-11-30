@@ -1,6 +1,6 @@
 {
   "_about": "Target-schema design standards enforced by domain-modernization/scripts/model_lint.py. Copied into .dbmod/standards.json at init; edit that copy, record why in an ADR.",
-  "version": "1.6",
+  "version": "2.0",
   "engine": "postgresql",
   "engine_min_version": "15",
   "naming": {
@@ -76,6 +76,9 @@
     "location": "db/data-migration",
     "legacy_access": "postgres_fdw foreign schema named legacy_src in the migration database",
     "id_mapping_schema": "migration_map",
+    "batch_size": 50000,
+    "cutover_window_minutes": null,
+    "foreign_columns": "used",
     "reconcile": {
       "_about": "04_reconcile.sql checks. money_scale: decimal places money is compared at (2 = to the penny). per_row: follow every legacy row through its id map and compare each money value. per_parent / per_month / per_currency: totals per foreign-key parent, per calendar month (in time_zone) and per currency (at currency_scales decimal places), so drift that cancels out overall still shows. examples: legacy keys listed per failing check. rounding: half-up (PostgreSQL round), half-even (banker's) or truncate, as agreed with finance. ruling_roles: who may rule which value is correct (reconcile_ruling.py).",
       "money_scale": 2,
@@ -106,6 +109,12 @@
     "examples": 5,
     "money_decimals": 2
   },
+  "security": {
+    "_about": "91_grants.sql and 92_mask_test_copy.sql per context. app_role: read/write for the application (default <context>_app). readonly_role: reporting; with readonly_excludes_pii it cannot select personal, special-category or credential columns.",
+    "app_role": null,
+    "readonly_role": "reporting_ro",
+    "readonly_excludes_pii": true
+  },
   "business_gate": {
     "_about": "The business confirms what the legacy system actually does before a design is accepted. SME questions live in .dbmod/legacy/sme_questions.json (built by build_report.py, answered with review.py sme).",
     "require_answered_sme_questions": true,
@@ -113,6 +122,7 @@
     "waiver_review_days": 90,
     "waiver_due_soon_days": 14,
     "max_waiver_renewals": 2,
-    "renewal_roles_after_limit": ["data-owner"]
+    "renewal_roles_after_limit": ["data-owner"],
+    "require_inventory_decisions": true
   }
 }

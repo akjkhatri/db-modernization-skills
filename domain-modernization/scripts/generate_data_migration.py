@@ -49,6 +49,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _dbmod as d  # noqa: E402
 from generate_migration import qi  # noqa: E402
+import cutover_kit as kit  # noqa: E402
 
 MONEY = {"amount", "amt", "price", "cost", "total", "balance", "fee", "charge", "tax", "vat", "principal", "interest",
          "premium", "limit", "deposit", "withdrawal", "debit", "credit", "payment", "refund", "payout", "discount",
@@ -222,13 +223,18 @@ def main():
          f"CREATE SCHEMA IF NOT EXISTS {mapsch};",
          f"-- money rounding agreed with finance ({rcfg['rounding']}); use it in transforms: {mapsch}.round_money(x, 2)",
          f"CREATE OR REPLACE FUNCTION {mapsch}.round_money(v numeric, s int) RETURNS numeric LANGUAGE sql IMMUTABLE AS $f$ {ROUNDING_SQL[rcfg['rounding']]} $f$;"]
-    for s, ts in sorted(foreign_tables.items()):
-        alias = legacy_schema_alias(s.lower())
-        P += [f"CREATE SCHEMA IF NOT EXISTS {alias};"]
-        P += [f"DROP FOREIGN TABLE IF EXISTS {alias}.{qi(t)};" for t in sorted(ts)]
-        P += [f"IMPORT FOREIGN SCHEMA {qi(s)} LIMIT TO ({', '.join(qi(t) for t in sorted(ts))}) FROM SERVER legacy_server INTO {alias};"]
+    P += kit.prerequisite_sql(mapsch)
+    fnd = d.load_findings(root) if os.path.exists(d.mem(root, "legacy", "findings.json")) else {}
+    PII = {x["ref"].lower(): x["class"] for x in fnd.get("pii_inventory", [])}
+    fmode = (std.get("data_migration") or {}).get("foreign_columns", "used")
+    fsql, LEFT_OUT = kit.foreign_tables(cat, mp, foreign_tables, legacy_schema_alias, PII, fmode)
+    if fmode != "all":
+        P.append("-- legacy columns: only those the mapping uses are imported (standards data_migration.foreign_columns = \"used\");"
+                 " the rest never reach this database")
+    P += fsql
 
     IDM, PRE, LOAD, REC, notes = [], [], [], [], []
+    LOADT, PII_KEYS = [], []
     deps_ext = set()
     for tn in order:
         t = tables[tn]
@@ -346,6 +352,14 @@ def main():
                 PRE.append((f"{tn}.{col}: value missing from reference table {sch}.{rt}",
                             f"SELECT p.{qi(col)}::text AS detail, count(*) AS n FROM ({proj}) p WHERE p.{qi(col)} IS NOT NULL "
                             f"AND p.{qi(col)}::text NOT IN (SELECT {qi(fk['references']['columns'][0])}::text FROM {qi(sch)}.{qi(rt)}) GROUP BY 1"))
+        LOADT.append({"tn": tn, "target": target, "sel_cols": sel_cols, "sel_exprs": sel_exprs, "where": where,
+                      "src_from": base_from + "".join("\n    " + x for x in lookups), "base_from": base_from,
+                      "ipk": ipk["name"] if ipk and kx else None, "kx": kx, "map": map_table(f"{sch}.{tn}") if ipk and kx else None,
+                      "change_column": tm.get("change_column")})
+        drv = cat["tables"][drv_key]
+        for kcol in (tm.get("legacy_key") or drv["primary_key"] or []):
+            if PII.get(f"{drv_key}.{kcol.lower()}"):
+                PII_KEYS.append(f"{drv['name']}.{kcol} ({PII[f'{drv_key}.{kcol.lower()}']})")
         LOAD += [f"-- {sch}.{tn} <- {', '.join(tm['sources'])}" + (f" · grain: {tm['grain']}" if tm.get("grain") else ""),
                  f"INSERT INTO {target} ({', '.join(sel_cols)})" + (" OVERRIDING SYSTEM VALUE" if ipk and kx else ""),
                  "SELECT " + ",\n       ".join(sel_exprs),
@@ -509,11 +523,17 @@ def main():
     out = os.path.join(root, std["data_migration"]["location"], ctx, f"v{ver:03d}")
     hdr = f"-- data migration · context {ctx} · model v{ver} ({m['status']}) · generated {d.now_iso()} from .dbmod lineage\n"
     d.write_text(os.path.join(out, "00_prerequisites.sql"), hdr + "\n".join(P) + "\n")
-    IDM.insert(0, f"-- rows added after the load by 03b_corrections.sql (finance rulings), kept out of the legacy-vs-target counts\n"
+    IDM.insert(0, "SET client_min_messages = warning;\n")
+    IDM.insert(1, f"-- rows added after the load by 03b_corrections.sql (finance rulings), kept out of the legacy-vs-target counts\n"
                   f"CREATE TABLE IF NOT EXISTS {mapsch}.corrections (ruling_id text NOT NULL, target_table text NOT NULL, parent_key text NOT NULL,\n"
                   f"  new_id bigint, column_name text, amount numeric, created_at timestamptz NOT NULL DEFAULT now(),\n"
-                  f"  PRIMARY KEY (ruling_id, target_table, parent_key));\n")
-    d.write_text(os.path.join(out, "01_id_maps.sql"), hdr + "BEGIN;\n" + "\n".join(IDM) + "COMMIT;\n")
+                  f"  PRIMARY KEY (ruling_id, target_table, parent_key));\n"
+                  f"CREATE TABLE IF NOT EXISTS {mapsch}.load_progress (context text, tbl text, last_new_id bigint, rows bigint, updated_at timestamptz,\n"
+                  f"  PRIMARY KEY (context, tbl));   -- 03_load_batched.sql\n"
+                  f"CREATE TABLE IF NOT EXISTS {mapsch}.delta_watermark (context text, tbl text, last_change timestamptz, PRIMARY KEY (context, tbl));"
+                  f"   -- 06_delta.sql\n")
+    lg = lambda step, ph: kit.log(mapsch, ctx, ver, step, ph)  # noqa: E731
+    d.write_text(os.path.join(out, "01_id_maps.sql"), hdr + lg("01_id_maps", "start") + "BEGIN;\n" + "\n".join(IDM) + "COMMIT;\n" + lg("01_id_maps", "end"))
     blocks = []
     for i, (lbl, q) in enumerate(PRE, 1):
         L = lbl.replace("'", "''")
@@ -527,9 +547,11 @@ END $chk$;""")
                  "-- One result row per data issue. An EMPTY result means 03_load.sql will pass: every check runs on the exact\n"
                  "-- projection the load inserts (casts, NOT NULL, CHECK, UNIQUE, lookups, reference data).\n"
                  "-- Every row is a data decision: fix at source, filter in the mapping, or default (record it in an ADR).\n"
+                 + lg("02_precheck", "start") +
                  "CREATE TEMP TABLE IF NOT EXISTS precheck_issues (seq int, issue text, detail text, n bigint);\nTRUNCATE precheck_issues;\n\n"
-                 + "\n".join(blocks) + "\n\nSELECT issue, detail, n FROM precheck_issues ORDER BY seq, n DESC NULLS FIRST;\n")
-    d.write_text(os.path.join(out, "03_load.sql"), hdr + "BEGIN;\nSET LOCAL statement_timeout = 0;\n\n" + "\n".join(LOAD) + "COMMIT;\n")
+                 + "\n".join(blocks) + "\n" + lg("02_precheck", "end") + "\nSELECT issue, detail, n FROM precheck_issues ORDER BY seq, n DESC NULLS FIRST;\n")
+    d.write_text(os.path.join(out, "03_load.sql"), hdr + lg("03_load", "start") + "BEGIN;\nSET LOCAL statement_timeout = 0;\n\n" + "\n".join(LOAD)
+                 + "COMMIT;\n" + lg("03_load", "end"))
     for ct, cc in sorted(CORR_TABLES):
         REC.append(("correcting lines", f"{ct}.{cc}",
                     f"SELECT NULL::numeric, NULL::numeric, (SELECT sum(amount) FROM {mapsch}.corrections WHERE target_table = '{sch}.{ct}'), "
@@ -540,7 +562,8 @@ END $chk$;""")
         "-- Correcting lines that finance asked for in a ruling (reconcile_ruling.py --correct-with-line), open periods only.\n"
         "-- Run after 03_load.sql and before 04_reconcile.sql. Safe to re-run: a correction already made is not repeated.\n"
         f"-- Each line is recorded in {mapsch}.corrections with its ruling, so the audit trail shows why it exists.\n"
-        "BEGIN;\n" + "\n".join(CORR) + "COMMIT;\n" if CORR else "-- no correcting lines requested by finance rulings\n"))
+        + lg("03b_corrections", "start") + "BEGIN;\n" + "\n".join(CORR) + "COMMIT;\n" + lg("03b_corrections", "end")
+        if CORR else "-- no correcting lines requested by finance rulings\n"))
     rblocks = []
     for i, (kind, lbl, q, fixed) in enumerate(REC, 1):
         ins = f"INSERT INTO reconcile_results (seq, check_type, target, source_raw, source_converted, target_value, diff_rows, max_abs_diff, ruled_rows, note"
@@ -565,6 +588,7 @@ END $rec$;""")
                  "-- Finance rulings (reconcile_ruling.py) mark differences where the migrated value is right and legacy was wrong:\n"
                  "--   those rows count as ruled_rows, not diff_rows. Rulings that the migration is wrong stay MISMATCH until fixed.\n"
                  "-- Every row that is not OK is explained (documented filter, ADR, ruling) or fixed, then the data owner signs 05_signoff.md.\n"
+                 + lg("04_reconcile", "start") +
                  f"SET TIME ZONE {sql_str(rcfg['time_zone'])};\n"
                  f"CREATE OR REPLACE FUNCTION pg_temp.dbmod_round(v numeric, s int) RETURNS numeric LANGUAGE sql IMMUTABLE AS $f$ {ROUNDING_SQL[rcfg['rounding']]} $f$;\n"
                  "CREATE TEMP TABLE IF NOT EXISTS reconcile_results (seq int, check_type text, target text, source_raw numeric, source_converted numeric,\n"
@@ -589,6 +613,7 @@ WHERE r.status LIKE 'MISMATCH%' AND r.check_type IN ('money total', 'money per p
   AND EXISTS (SELECT 1 FROM reconcile_results p WHERE p.check_type = 'money per row' AND p.target = r.target
               AND p.diff_rows = 0 AND p.ruled_rows > 0);
 
+""" + lg("04_reconcile", "end") + """
 SELECT check_type, target, source_raw, source_converted, target_value, diff_rows, max_abs_diff, ruled_rows, status, note
 FROM reconcile_results ORDER BY seq;
 """ if REC else hdr + "-- nothing to reconcile\n")
@@ -613,6 +638,25 @@ FROM reconcile_results ORDER BY seq;
                "## Decision", "", "- [ ] Reconcile accepted. Data owner: <Name>, date: <date>",
                "- [ ] Recorded in `.dbmod/decisions/` (ADR-____), with any accepted differences listed", ""]
     d.write_text(os.path.join(out, "05_signoff.md"), "\n".join(signoff) + "\n")
+    kres = kit.write_all(out, hdr, ctx, ver, sch, mapsch, LOADT, IDM, tables, std, root, m, PII_KEYS)
+    window = (std.get("data_migration") or {}).get("cutover_window_minutes")
+    gates = ["Model accepted with the required approvals (`accept_model.py`)",
+             "No open SME questions on this context's legacy tables; no overdue waivers (`memory_status.py`)",
+             "Business logic in legacy (triggers, procedures, jobs) touching these tables has a decision (`inventory.py list`)",
+             "Downstream consumers of these tables have a cutover plan (`inventory.py list --kind consumer`)",
+             "`02_precheck.sql` returns no rows on the production copy",
+             "`04_reconcile.sql`: every row OK or explained; `05_signoff.md` signed by the data owner",
+             "Two rehearsals completed; `07_timings.sql` total within the cutover window",
+             "Rollback (`99_rollback.sql`) rehearsed; rollback deadline and owner agreed",
+             "`91_grants.sql` applied; test copies masked with `92_mask_test_copy.sql`",
+             "Date for `98_purge_id_maps.sql` agreed (retention period)"]
+    d.write_text(os.path.join(out, "CUTOVER.md"), kit.runbook(ctx, ver, sch, sorted(deps_ext), window, gates, LEFT_OUT))
+    if PII_KEYS:
+        print("WARNING: legacy keys stored in the id maps include personal data: " + ", ".join(PII_KEYS)
+              + ". migration_map is not readable by PUBLIC; purge it after the retention period (98_purge_id_maps.sql).")
+    pii_left = [f"{c} ({p_})" for c, p_ in LEFT_OUT if p_]
+    if pii_left:
+        print("legacy columns left out of the import (unused by the mapping), including personal/payment data: " + ", ".join(pii_left))
     retired = mp.get("retired", [])
     readme = [f"# Data migration: {ctx} (model v{ver})", "",
               "Run against the NEW database, with legacy reachable via postgres_fdw:", "",
@@ -624,6 +668,17 @@ FROM reconcile_results ORDER BY seq;
               "5. `04_reconcile.sql`: reconcile report, every row must be `OK`: row counts; money totals raw legacy vs converted vs target;"
               f" every money value per row to {S} dp; totals per parent and per month. Explain or fix anything else",
               "6. `05_signoff.md`: the data owner reviews the reconcile output and signs it off before go-live", "",
+              "Cutover (see `CUTOVER.md`, the runbook with the go/no-go list):", "",
+              f"- `03_load_batched.sql`: instead of 03 for large tables: commits every {(std.get('data_migration') or {}).get('batch_size', 50000)} rows and resumes after a failure",
+              "- `06_delta.sql`: rows added or changed in legacy since the load (run in the freeze); rows deleted in legacy are reported, not deleted",
+              "- `07_timings.sql`: step timings per rehearsal (`SET dbmod.rehearsal = 'R1';`) against the cutover window",
+              f"- `99_rollback.sql`: empties this context's loaded tables (guarded: `SET dbmod.confirm_rollback = '{ctx}';`)", "",
+              "Security:", "",
+              "- `00_prerequisites.sql` imports only the legacy columns the mapping uses" + (f" ({len(LEFT_OUT)} left out)" if LEFT_OUT else ""),
+              f"- `91_grants.sql`: application and read-only roles; the read-only role does not see personal columns ({len(kres['hidden_from_readonly'])} hidden)",
+              f"- `92_mask_test_copy.sql`: masks {kres['masked_columns']} personal column(s) in test copies (guarded: `SET dbmod.environment = 'test';`)",
+              f"- `98_purge_id_maps.sql`: removes the legacy keys after the retention period (guarded: `SET dbmod.confirm_purge = '{ctx}';`)"
+              + (f". **The keys include personal data: {', '.join(PII_KEYS)}**" if PII_KEYS else ""), "",
               "Re-runnable: the id maps are idempotent. Truncate the target tables before re-running 03.", ""]
     if deps_ext:
         readme += ["**Depends on other contexts being loaded first** (their id maps are used): " + ", ".join(sorted(deps_ext)), ""]

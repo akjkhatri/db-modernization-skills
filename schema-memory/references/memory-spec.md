@@ -27,6 +27,8 @@ This is the contract shared by all three skills. Scripts enforce most of it, and
       sme_questions.json        questions for the business, with answers and who gave them (business gate)
       sme_history.json          one dated snapshot of open/answered/waived counts per day they change (trend)
       profile.json              data profile: per-table/column metrics + data findings DP-nnnn (profile_data.py)
+      inventory.json            legacy logic (triggers, procedures, jobs, views) and downstream consumers, each with a decision
+      inventory/extract_logic.sql  generated read-only SQL that lists the logic in a PostgreSQL legacy database
       profiling/profile.sql     generated read-only profiling SQL; profile_result.csv is what it returned
       assessment/report.md      assessment report (narrative + generated sections)
       assessment/erd/*.md       Mermaid ERDs per legacy domain
@@ -40,7 +42,9 @@ This is the contract shared by all three skills. Scripts enforce most of it, and
     decisions/index.json + ADR-nnnn-*.md
     decisions/reconcile_rulings.json   finance rulings on reconcile differences (reconcile_ruling.py)
   db/migration/                 Flyway migrations (location set in standards.json)
-  db/data-migration/<ctx>/      one-off legacy -> new ETL scripts, reconcile report (04) and data-owner sign-off sheet (05)
+  db/data-migration/<ctx>/      one-off legacy -> new ETL scripts, reconcile report (04), data-owner sign-off sheet (05),
+                                cutover kit (03_load_batched, 06_delta, 07_timings, 99_rollback, CUTOVER.md) and
+                                security scripts (91_grants, 92_mask_test_copy, 98_purge_id_maps)
 ```
 
 ## 2. Lifecycles

@@ -253,6 +253,14 @@ TYPE_FAMILY = {
     "uuid": "uuid", "boolean": "bool", "date": "date",
     "timestamp without time zone": "ts", "timestamp with time zone": "tstz",
     "json": "json", "jsonb": "json", "bytea": "bin",
+    # other databases' catalogs (v2.0): SQL Server, Oracle, MySQL, DB2
+    "varchar": "str", "nvarchar": "str", "char": "str", "nchar": "str", "varchar2": "str", "nvarchar2": "str",
+    "clob": "str", "nclob": "str", "ntext": "str", "longtext": "str", "mediumtext": "str", "tinytext": "str",
+    "int": "int", "tinyint": "int", "mediumint": "int", "decimal": "num", "number": "num", "smallmoney": "money",
+    "float": "float", "binary_float": "float", "binary_double": "float", "double": "float",
+    "datetime": "ts", "datetime2": "ts", "smalldatetime": "ts", "datetimeoffset": "tstz",
+    "timestamp with local time zone": "tstz", "bit": "bool", "uniqueidentifier": "uuid",
+    "blob": "bin", "varbinary": "bin", "binary": "bin", "image": "bin", "raw": "bin", "long raw": "bin",
 }
 
 
@@ -462,6 +470,25 @@ def context_legacy_tables(root, model, mapping):
             if len(parts) >= 2:
                 tables.add(".".join(parts[:2]))
     return tables
+
+
+# --- legacy logic and downstream consumers (v2.0) -------------------------------------------
+
+LOGIC_KINDS = ("trigger", "procedure", "function", "job", "view")
+CONSUMER_KINDS = ("report", "feed", "extract", "api", "bi", "application", "other")
+LOGIC_DECISIONS = ("move-to-app", "keep-in-db", "replace", "retire")
+CONSUMER_DECISIONS = ("repoint", "compat-view", "rebuild", "retire")
+
+
+def load_inventory(root):
+    return load_json(mem(root, "legacy", "inventory.json"), default={"items": []})
+
+
+def inventory_open_for(root, tables):
+    """Inventory items (legacy logic, downstream consumers) that touch these legacy tables and have no decision yet."""
+    tables = {t.lower() for t in tables}
+    return [it for it in load_inventory(root)["items"]
+            if not it.get("decision") and (not it.get("tables") or {t.lower() for t in it["tables"]} & tables)]
 
 
 # --- waiver tracking (v1.2) -------------------------------------------------------------

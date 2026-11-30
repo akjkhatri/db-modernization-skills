@@ -219,4 +219,17 @@ python3 $LA/build_report.py $R >/dev/null
 grep -A2 "## 12. Data profile" "$W/app/.dbmod/legacy/assessment/report.md" | tail -1
 python3 $LA/review.py $R sme list --open | grep -c "placeholder parent\|same code\|rounding rule\|real one\|still used\|placeholder dates" | sed 's/^/  data-profile SME questions: /'
 python3 $MEM/memory_status.py $R | grep "data profile"
+echo "== v2.0 cutover kit, security, inventory"
+BV=$(ls -d "$W/app/db/data-migration/billing"/v* | sort | tail -1)
+for f in 03_load_batched.sql 06_delta.sql 07_timings.sql 91_grants.sql 92_mask_test_copy.sql 98_purge_id_maps.sql 99_rollback.sql CUTOVER.md; do
+  [ -f "$BV/$f" ] || { echo "FAIL: $f missing"; exit 1; }; done; echo "  cutover and security files generated"
+grep -q "card_no" "$BV/00_prerequisites.sql" && grep -q "not imported (unused by the mapping):.*card_no" "$BV/00_prerequisites.sql" \
+  && echo "  00_prerequisites.sql: pymt.card_no not imported"
+python3 $LA/inventory.py $R add --kind report --name "Aged debt report" --tables inv_hdr,pymt --owner "Credit control"
+INV=$(python3 $LA/inventory.py $R list --open | grep -oE "^INV-[0-9]+" | tail -1)
+python3 $DM/cutover_check.py $R --context billing > /tmp/dbmod-cutover.log && { echo "FAIL: expected NO-GO"; exit 1; }
+grep -E "NO-GO|\[ \] legacy logic" /tmp/dbmod-cutover.log
+python3 $LA/inventory.py $R decide $INV --decision repoint --by "Credit Lead:product-owner" --note "Report rebuilt on billing views"
+{ python3 $DM/cutover_check.py $R --context billing || true; } | grep "\[x\] legacy logic"
+python3 $LA/profile_data.py $R plan --dialect ansi | head -1
 echo; echo "Flyway:"; ls "$W/app/db/migration"; echo "Data migration:"; find "$W/app/db/data-migration" -type f | sort

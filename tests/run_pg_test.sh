@@ -233,4 +233,90 @@ $LA/build_report.py --root $W/app >/dev/null
 $LA/review.py --root $W/app sme list | grep -q "resolved-by-review.*public.pymt.inv_no" && echo "  -> settling $ORPH closed its SME question" || { echo "FAIL: question not settled"; exit 1; }
 cp $W/app/.dbmod/legacy/profiling/profile_result.csv /tmp/dbmod-profile_result.csv
 echo "== v1.6 all checks passed"
+
+# ---------------------------------------------------------------- v2.0: cutover kit, security, inventory, portable profiling
+STD=$W/app/.dbmod/standards.json
+python3 - "$STD" <<'EOF'
+import json,sys; p=sys.argv[1]; s=json.load(open(p)); s["data_migration"].update(batch_size=2, cutover_window_minutes=240); json.dump(s,open(p,"w"),indent=2)
+EOF
+$GEN billing >/dev/null
+echo "== v2.0 (1) the legacy import only brings across the columns the mapping uses"
+$PSQL -d app -f "$LATEST/00_prerequisites.sql" >/dev/null 2>&1
+N=$($PSQL -d app -At -c "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'legacy_src' AND table_name = 'pymt' AND column_name IN ('card_no', 'bank_acct', 'sort_cd')")
+[ "$N" = 0 ] && echo "  -> card_no, bank_acct, sort_cd are not in legacy_src.pymt" || { echo "FAIL: card data imported"; exit 1; }
+echo "== v2.0 (2) batched, resumable load (2 rows per batch); a constraint makes the payment load fail half-way"
+export PGOPTIONS="-c dbmod.rehearsal=R1"
+$PSQL -d app -c "TRUNCATE billing.payment, billing.invoice_line, billing.invoice; DELETE FROM migration_map.load_progress; DELETE FROM migration_map.corrections WHERE target_table LIKE 'billing.%'"
+$PSQL -d app -f "$LATEST/01_id_maps.sql" >/dev/null
+$PSQL -d app -c "ALTER TABLE billing.payment ADD CONSTRAINT test_no_big_payments CHECK (amount < 100) NOT VALID"
+if $PSQL -d app -f "$LATEST/03_load_batched.sql" >/tmp/v20-2a.log 2>&1; then echo "FAIL: expected the batched load to stop"; exit 1; fi
+$PSQL -d app -At -c "SELECT 'after the failure: invoices ' || (SELECT count(*) FROM billing.invoice) || ', lines ' || (SELECT count(*) FROM billing.invoice_line) || ', payments ' || (SELECT count(*) FROM billing.payment) || '; progress: ' || (SELECT string_agg(tbl || ' up to id ' || last_new_id, ', ' ORDER BY tbl) FROM migration_map.load_progress WHERE context = 'billing')" | tee /tmp/v20-2b.log
+expect /tmp/v20-2b.log "invoices 4, lines 6, payments 2; progress: .*payment up to id" "invoices and lines done; payments stopped half-way, first batch kept" x
+$PSQL -d app -c "ALTER TABLE billing.payment DROP CONSTRAINT test_no_big_payments"
+$PSQL -d app -f "$LATEST/03_load_batched.sql" >/dev/null
+$PSQL -d app -f "$LATEST/03b_corrections.sql" >/dev/null
+$PSQL -d app -f "$LATEST/04_reconcile.sql" > /tmp/v20-2c.log
+expect /tmp/v20-2c.log "row count +\| payment .*\| OK" "re-run resumed: payment row count matches legacy, nothing loaded twice" "row count"
+expect /tmp/v20-2c.log "row count +\| invoice_line .*\| OK" "invoice lines match too" "row count"
+expect /tmp/v20-2c.log "money per row +\| payment\.amount .*\| OK" "payments match per row" payment
+
+echo "== v2.0 (3) delta: after the load, legacy gets a new payment, a changed amount and a deleted refund"
+$PSQL -d legacy -c "INSERT INTO pymt (pymt_id, inv_no, pymt_dt, amt, pymt_method) VALUES (9006, 5001, '2023-04-02 11:00', 15.00, 'CARD');
+  UPDATE pymt SET amt = 31.00 WHERE pymt_id = 9002; DELETE FROM pymt WHERE pymt_id = 9004"
+$PSQL -d app -f "$LATEST/06_delta.sql" | tee /tmp/v20-3a.log | grep -E "tbl|payment"
+expect /tmp/v20-3a.log "payment +\| +1 \| +1 \| +1 \| 9004" "1 inserted, 1 updated, refund 9004 reported as deleted in legacy (not deleted)" payment
+$PSQL -d app -f "$LATEST/04_reconcile.sql" > /tmp/v20-3b.log
+expect /tmp/v20-3b.log "row count +\| payment .*MISMATCH" "reconcile keeps the deletion visible until the business decides" "row count"
+expect /tmp/v20-3b.log "money per row +\| payment\.amount .*\| OK" "the changed amount (31.00) and the new payment match per row" payment
+
+echo "== v2.0 (4) timings per rehearsal"
+$PSQL -d app -f "$LATEST/07_timings.sql" | tee /tmp/v20-4.log | grep -E "R1|rehearsal" | head -8
+expect /tmp/v20-4.log "R1 .*03_load_batched" "R1 steps timed (the failed batched run shows as unfinished)" R1
+expect /tmp/v20-4.log "R1 .*fits the window" "total compared with the 240-minute window" R1
+unset PGOPTIONS
+
+echo "== v2.0 (5) grants and masking (customer context: display_name and email_address are personal)"
+$GEN customer >/dev/null
+$PSQL -d app -f "$CUST/91_grants.sql" >/dev/null
+$PSQL -d app -At -c "SELECT 'reporting_ro cannot read: ' || string_agg(column_name, ', ' ORDER BY column_name) FROM information_schema.columns WHERE table_schema = 'customer' AND table_name = 'customer' AND NOT has_column_privilege('reporting_ro', 'customer.customer', column_name, 'SELECT')" | tee /tmp/v20-5a.log
+expect /tmp/v20-5a.log "cannot read: display_name, email_address$" "personal columns hidden from the read-only role" x
+echo "   refused without a test environment:"; refused $PSQL -d app -f "$CUST/92_mask_test_copy.sql"
+PGOPTIONS="-c dbmod.environment=test" $PSQL -d app -f "$CUST/92_mask_test_copy.sql" >/dev/null
+$PSQL -d app -At -c "SELECT string_agg(display_name || ' / ' || coalesce(email_address, '-'), '; ' ORDER BY customer_id) FROM customer.customer" | tee /tmp/v20-5b.log
+expect /tmp/v20-5b.log "^masked-[0-9]+ / .*; masked-[0-9]+ / user[0-9]+@example\.invalid$" "names and emails masked, keyed on the id" x
+
+echo "== v2.0 (6) legacy logic and downstream consumers: register, decide, go/no-go"
+$PSQL -d legacy -c "CREATE FUNCTION mark_paid() RETURNS trigger LANGUAGE plpgsql AS \$f\$ BEGIN UPDATE inv_hdr SET paid_flg = 'Y' WHERE inv_no = NEW.inv_no; RETURN NEW; END \$f\$;
+  CREATE TRIGGER trg_pymt_mark_paid AFTER INSERT ON pymt FOR EACH ROW EXECUTE FUNCTION mark_paid()"
+$LA/inventory.py --root $W/app plan | head -1
+$PGBIN/psql -h /tmp -p $PORT -U postgres -d legacy -q --csv -f $W/app/.dbmod/legacy/inventory/extract_logic.sql > /tmp/logic.csv
+$LA/inventory.py --root $W/app ingest --file /tmp/logic.csv
+$LA/inventory.py --root $W/app add --kind feed --name "Nightly GL export" --tables inv_hdr,pymt --owner "Finance ops"
+$LA/inventory.py --root $W/app list | tee /tmp/v20-6a.log
+expect /tmp/v20-6a.log "trigger +public\.trg_pymt_mark_paid ON pymt .*NO DECISION" "the trigger that marks invoices paid was found" trigger
+expect /tmp/v20-6a.log "function +public\.mark_paid +inv_hdr .*NO DECISION" "and its function, with the table it updates" function
+python3 $PKG/domain-modernization/scripts/cutover_check.py --root $W/app --context billing > /tmp/v20-6b.log || true
+expect /tmp/v20-6b.log "\[ \] legacy logic and downstream consumers .*undecided" "go/no-go lists the undecided items" legacy
+for id in $(grep -oE "^INV-[0-9]+" /tmp/v20-6a.log); do
+  $LA/inventory.py --root $W/app decide $id --decision $(grep "^$id" /tmp/v20-6a.log | grep -q " feed " && echo repoint || echo move-to-app) --by "Dev Lead:architect" --note "Paid status derived in the billing service" >/dev/null; done
+python3 $PKG/domain-modernization/scripts/cutover_check.py --root $W/app --context billing > /tmp/v20-6c.log || true
+expect /tmp/v20-6c.log "\[x\] legacy logic and downstream consumers" "after the decisions that check passes" legacy
+
+echo "== v2.0 (7) portable profiling SQL (for Oracle / SQL Server), run here on PostgreSQL"
+rm -rf /tmp/dbmod-ansi && cp -r $W/app /tmp/dbmod-ansi
+$LA/profile_data.py --root /tmp/dbmod-ansi plan --dialect sqlserver | head -1
+$PGBIN/psql -h /tmp -p $PORT -U postgres -d legacy -q --csv -f /tmp/dbmod-ansi/.dbmod/legacy/profiling/profile_sqlserver.sql > /tmp/p_ss.csv
+$LA/profile_data.py --root /tmp/dbmod-ansi ingest --file /tmp/p_ss.csv | tee /tmp/v20-7.log | head -1
+expect /tmp/v20-7.log "public\.pymt\.inv_no: 1 row\(s\) reference a missing parent" "same orphan found with the portable SQL" pymt
+
+echo "== v2.0 (8) rollback and purge (guarded)"
+echo "   refused without confirmation:"; refused $PSQL -d app -f "$LATEST/99_rollback.sql"
+PGOPTIONS="-c dbmod.confirm_rollback=billing" $PSQL -d app -f "$LATEST/99_rollback.sql" >/dev/null
+$PSQL -d app -At -c "SELECT 'billing rows after rollback: ' || ((SELECT count(*) FROM billing.invoice) + (SELECT count(*) FROM billing.invoice_line) + (SELECT count(*) FROM billing.payment))" | tee /tmp/v20-8a.log
+expect /tmp/v20-8a.log "after rollback: 0$" "billing emptied (legacy was only read, so nothing to undo there)" x
+echo "   refused without confirmation:"; refused $PSQL -d app -f "$LATEST/98_purge_id_maps.sql"
+PGOPTIONS="-c dbmod.confirm_purge=billing" $PSQL -d app -f "$LATEST/98_purge_id_maps.sql" >/dev/null
+$PSQL -d app -At -c "SELECT 'billing id maps left: ' || count(*) FROM pg_tables WHERE schemaname = 'migration_map' AND tablename LIKE 'billing\_\_%'" | tee /tmp/v20-8b.log
+expect /tmp/v20-8b.log "maps left: 0$" "legacy keys purged" x
+echo "== v2.0 all checks passed"
 $AS "$PGBIN/pg_ctl -D $DATA stop -m fast" >/dev/null

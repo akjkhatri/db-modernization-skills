@@ -14,6 +14,8 @@ Two steps, so no database driver is needed and nothing runs against legacy witho
       Run it yourself against legacy, e.g.
         psql "<legacy connection>" -q -f .dbmod/legacy/profiling/profile.sql > .dbmod/legacy/profiling/profile_result.csv
       Other databases: adapt the SQL, keeping the CSV shape (table_name,column_name,metric,value,detail).
+  profile_data.py plan --dialect ansi|sqlserver   portable SQL for legacy that isn't PostgreSQL (Oracle, DB2, SQL Server):
+      one SELECT; export its result as CSV with a header row
   profile_data.py ingest [--root R] --file .dbmod/legacy/profiling/profile_result.csv
       writes .dbmod/legacy/profile.json: per-table/column metrics and findings DP-0001.. (LA-DAT-*),
       with stable ids and review status kept across re-profiling.
@@ -60,6 +62,90 @@ def settings(root):
     return p
 
 
+def plan_portable(root, a, cat, cfg, rels, tabs):
+    """One SELECT ... UNION ALL in portable SQL (v2.0): Oracle, DB2 and others ('ansi'), or SQL Server ('sqlserver').
+    No temp table, regex or arrays: the client exports the result set as CSV with a header row. Not covered here:
+    text dates that don't parse (no portable regex) and examples for orphans/duplicates beyond one value."""
+    ss = a.dialect == "sqlserver"
+    V = "VARCHAR(4000)" if ss else "VARCHAR(4000)"
+
+    def dlit(x):
+        return f"CAST('{x}' AS DATE)" if ss else f"DATE '{x}'"
+
+    def s_(x):
+        return f"CAST({x} AS {V})"
+    md = int(cfg["money_decimals"])
+    ph = ", ".join(dlit(x) for x in cfg["placeholder_dates"] if not (ss and x < "1753"))
+    ph_txt = ", ".join(lit(x.replace("-", "")) for x in cfg["placeholder_dates"]) + ", '00000000', '0'"
+    parts = []
+
+    def row(t, c, m, v, det, frm, extra=""):
+        parts.append(f"SELECT {lit(t)} AS table_name, {lit(c)} AS column_name, {lit(m)} AS metric, {s_(v)} AS value, "
+                     f"{s_(det) if det != 'NULL' else 'CAST(NULL AS ' + V + ')'} AS detail FROM {frm}{extra}")
+    for key, t in sorted(tabs.items()):
+        src = f"{qi(t['schema'])}.{qi(t['name'])}"
+        row(key, "", "rows", "COUNT(*)", "'exact'", src)
+        bad_types = False
+        for c in t["columns"]:
+            col, fam, toks = qi(c["name"]), d.type_family(c.get("data_type") or c.get("type") or ""), set(d.tokens(c["name"]))
+            if fam in ("json", "bin", "other"):
+                bad_types = True
+                row(key, c["name"], "nulls", f"SUM(CASE WHEN {col} IS NULL THEN 1 ELSE 0 END)", "NULL", src)
+                continue
+            row(key, c["name"], "nulls", f"SUM(CASE WHEN {col} IS NULL THEN 1 ELSE 0 END)", "NULL", src)
+            row(key, c["name"], "distinct", f"COUNT(DISTINCT {col})", "NULL", src)
+            if fam == "str":
+                row(key, c["name"], "empty", f"SUM(CASE WHEN {col} = '' THEN 1 ELSE 0 END)", "NULL", src)
+                row(key, c["name"], "padded", f"SUM(CASE WHEN {col} <> TRIM({col}) THEN 1 ELSE 0 END)", "NULL", src)
+                if (c.get("max_length") or 999) <= 30 or toks & CODE_TOKENS:
+                    row(key, c["name"], "case_variants", f"COUNT(DISTINCT {col}) - COUNT(DISTINCT UPPER(TRIM({col})))", "NULL", src)
+                if toks & DATE_TOKENS:
+                    row(key, c["name"], "placeholder_dates", f"SUM(CASE WHEN REPLACE(TRIM({col}), '-', '') IN ({ph_txt}) THEN 1 ELSE 0 END)", "NULL", src)
+            if fam in ("date", "ts", "tstz"):
+                row(key, c["name"], "min", f"MIN({col})", "NULL", src)
+                row(key, c["name"], "max", f"MAX({col})", "NULL", src)
+                row(key, c["name"], "placeholder_dates", f"SUM(CASE WHEN CAST({col} AS DATE) IN ({ph}) THEN 1 ELSE 0 END)", "NULL", src)
+            if fam in ("int", "num", "float", "money"):
+                nx = f"CAST({col} AS DECIMAL(38,10))"
+                row(key, c["name"], "min", f"MIN({nx})", "NULL", src)
+                row(key, c["name"], "max", f"MAX({nx})", "NULL", src)
+                row(key, c["name"], "negatives", f"SUM(CASE WHEN {nx} < 0 THEN 1 ELSE 0 END)", "NULL", src)
+                if fam in ("num", "float", "money") and (toks & MONEY_TOKENS or fam == "money"):
+                    row(key, c["name"], "sub_unit", f"SUM(CASE WHEN {nx} <> ROUND({nx}, {md}) THEN 1 ELSE 0 END)", "NULL", src)
+            if fam in ("str", "bool") and (toks & CODE_TOKENS or (c.get("max_length") or 999) <= 3 or fam == "bool"):
+                val = s_("COALESCE(" + s_(col) + ", '(null)')")
+                cnt = s_("COUNT(*)")
+                parts.append(f"SELECT {lit(key)}, {lit(c['name'])}, 'value', {val}, {cnt} FROM {src} GROUP BY {col}")
+        if not t.get("primary_key") and not bad_types:
+            allc = ", ".join(qi(c["name"]) for c in t["columns"])
+            parts.append(f"SELECT {lit(key)}, '', 'duplicate_rows', {s_('COALESCE(SUM(n - 1), 0)')}, CAST(NULL AS {V}) "
+                         f"FROM (SELECT COUNT(*) AS n FROM {src} GROUP BY {allc} HAVING COUNT(*) > 1) dup")
+    for r in rels:
+        if r["table"] not in tabs or r["ref_table"] not in cat["tables"]:
+            continue
+        ct, pt = cat["tables"][r["table"]], cat["tables"][r["ref_table"]]
+        ccols = {c["name"].lower(): c for c in ct["columns"]}
+        pcols = {c["name"].lower(): c for c in pt["columns"]}
+        if not all(x.lower() in ccols for x in r["columns"]) or not all(x.lower() in pcols for x in r["ref_columns"]):
+            continue
+        conds = " AND ".join(f"TRIM({s_('p.' + qi(pcols[pc.lower()]['name']))}) = TRIM({s_('c.' + qi(ccols[cc.lower()]['name']))})"
+                             for cc, pc in zip(r["columns"], r["ref_columns"]))
+        notnull = " AND ".join(f"c.{qi(ccols[x.lower()]['name'])} IS NOT NULL" for x in r["columns"])
+        first = qi(ccols[r["columns"][0].lower()]["name"])
+        rel = f"{','.join(r['columns'])}->{r['ref_table']}.{','.join(r['ref_columns'])}"
+        parts.append(f"SELECT {lit(r['table'])}, {lit(rel)}, 'orphans', {s_('COUNT(*)')}, {s_('MIN(' + s_('c.' + first) + ')')} "
+                     f"FROM {qi(ct['schema'])}.{qi(ct['name'])} c WHERE {notnull} AND NOT EXISTS "
+                     f"(SELECT 1 FROM {qi(pt['schema'])}.{qi(pt['name'])} p WHERE {conds})")
+    head = [f"-- Data profile, portable SQL for {'SQL Server 2017+' if ss else 'Oracle 12c+, DB2 and other ANSI databases'} "
+            "(generated by profile_data.py plan --dialect).",
+            "-- One result set. Export it as CSV WITH a header row (table_name,column_name,metric,value,detail), then",
+            "--   profile_data.py ingest --file <that csv>",
+            "-- Not covered in portable SQL: text dates that don't parse; examples beyond one value per orphan check.",
+            "-- If one table fails (permissions, an odd type), remove its lines and run the rest; profile it separately.",
+            f"-- {len(tabs)} table(s), full scan (sampling syntax differs per database: add it per table if needed)."]
+    return "\n".join(head) + "\n" + "\nUNION ALL\n".join(parts) + ";\n"
+
+
 def plan(root, a):
     cat = d.load_catalog(root)
     cfg = settings(root)
@@ -67,6 +153,13 @@ def plan(root, a):
             if r.get("status") != "rejected"]
     want = {x.strip().lower() for x in a.tables.split(",")} if a.tables else None
     tabs = {k: t for k, t in cat["tables"].items() if t.get("kind", "table") == "table" and (not want or k in want)}
+    if a.dialect != "postgres":
+        os.makedirs(d.mem(root, "legacy", "profiling"), exist_ok=True)
+        p = d.mem(root, "legacy", "profiling", f"profile_{a.dialect}.sql")
+        d.write_text(p, plan_portable(root, a, cat, cfg, rels, tabs))
+        print(f"wrote {os.path.relpath(p, root)} ({len(tabs)} tables, {a.dialect} SQL: one result set, export it as CSV with a header)")
+        print("  profile_data.py ingest --file <exported csv>")
+        return
     samp = f" TABLESAMPLE SYSTEM ({float(a.sample_percent)})" if a.sample_percent else ""
     ph = ", ".join(lit(x) for x in cfg["placeholder_dates"])
     ph_txt = ", ".join(lit(x.replace("-", "")) for x in cfg["placeholder_dates"]) + ", '00000000', '0'"
@@ -311,6 +404,8 @@ def main():
     p = sub.add_parser("plan")
     p.add_argument("--sample-percent", type=float)
     p.add_argument("--tables")
+    p.add_argument("--dialect", choices=["postgres", "ansi", "sqlserver"], default="postgres",
+                   help="postgres (default): temp table + COPY via psql; ansi / sqlserver: one portable SELECT to export as CSV")
     i = sub.add_parser("ingest")
     i.add_argument("--file", required=True)
     a = ap.parse_args()

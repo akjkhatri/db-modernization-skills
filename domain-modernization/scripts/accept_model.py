@@ -109,6 +109,11 @@ def check_business_gate(root, std, m, mp, adrs_now, waived):
                                 f"get the business's answer (sme answer) or record a review (sme review)")
                 else:
                     waived.append(q)
+    if cfg.get("require_inventory_decisions", True):
+        # logic in the legacy database and downstream consumers of these tables need a decision (v2.0)
+        for it in d.inventory_open_for(root, d.context_legacy_tables(root, m, mp)):
+            errs.append(f"{it['id']} {it['kind']} '{it['name']}' (on {', '.join(it.get('tables') or [])}) has no decision: "
+                        f"inventory.py decide {it['id']} --decision ... --by \"Name:role\"")
     return errs
 
 

@@ -100,6 +100,48 @@ WHERE con.contype = 'f';
 ```
 Pass both files: `--input legacy_catalog.csv --input legacy_fks.csv`.
 
+### SQL Server and Oracle catalogs (v2.0)
+Export with the same column names; `ingest_catalog.py` recognises SQL Server and Oracle types (nvarchar, datetime2, bit, money, number, varchar2, clob …).
+
+SQL Server (run in SSMS or sqlcmd, save the grid as CSV with headers):
+```sql
+SELECT s.name AS table_schema, t.name AS table_name, 'table' AS table_type,
+       (SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id = t.object_id AND p.index_id IN (0, 1)) AS row_count,
+       CAST(ep.value AS nvarchar(4000)) AS table_comment, c.column_id AS ordinal_position, c.name AS column_name,
+       TYPE_NAME(c.user_type_id) + CASE WHEN TYPE_NAME(c.user_type_id) IN ('varchar','nvarchar','char','nchar')
+         THEN '(' + CASE WHEN c.max_length = -1 THEN 'max' ELSE CAST(c.max_length / CASE WHEN TYPE_NAME(c.user_type_id) LIKE 'n%' THEN 2 ELSE 1 END AS varchar) END + ')'
+         WHEN TYPE_NAME(c.user_type_id) IN ('decimal','numeric') THEN '(' + CAST(c.precision AS varchar) + ',' + CAST(c.scale AS varchar) + ')' ELSE '' END AS data_type,
+       CASE WHEN c.is_nullable = 1 THEN 'YES' ELSE 'NO' END AS is_nullable, OBJECT_DEFINITION(c.default_object_id) AS column_default,
+       CASE WHEN EXISTS (SELECT 1 FROM sys.index_columns ic JOIN sys.indexes i ON i.object_id = ic.object_id AND i.index_id = ic.index_id
+                         WHERE ic.object_id = t.object_id AND ic.column_id = c.column_id AND i.is_primary_key = 1) THEN 'PK'
+            WHEN fk.parent_object_id IS NOT NULL THEN 'FK' END AS constraint_type,
+       rs.name AS ref_schema, rt.name AS foreign_table_name, rc.name AS foreign_column_name, CAST(cp.value AS nvarchar(4000)) AS description
+FROM sys.tables t JOIN sys.schemas s ON s.schema_id = t.schema_id JOIN sys.columns c ON c.object_id = t.object_id
+LEFT JOIN sys.foreign_key_columns fk ON fk.parent_object_id = t.object_id AND fk.parent_column_id = c.column_id
+LEFT JOIN sys.tables rt ON rt.object_id = fk.referenced_object_id LEFT JOIN sys.schemas rs ON rs.schema_id = rt.schema_id
+LEFT JOIN sys.columns rc ON rc.object_id = fk.referenced_object_id AND rc.column_id = fk.referenced_column_id
+LEFT JOIN sys.extended_properties ep ON ep.major_id = t.object_id AND ep.minor_id = 0 AND ep.name = 'MS_Description'
+LEFT JOIN sys.extended_properties cp ON cp.major_id = t.object_id AND cp.minor_id = c.column_id AND cp.name = 'MS_Description'
+ORDER BY 1, 2, c.column_id;
+```
+Oracle (SQL Developer or SQLcl `SET SQLFORMAT csv`, one schema; names are upper case, which is fine):
+```sql
+SELECT c.owner AS table_schema, c.table_name, 'table' AS table_type, t.num_rows AS row_count, tc.comments AS table_comment,
+       c.column_id AS ordinal_position, c.column_name,
+       c.data_type || CASE WHEN c.data_type IN ('VARCHAR2','NVARCHAR2','CHAR','NCHAR') THEN '(' || c.char_length || ')'
+                           WHEN c.data_type = 'NUMBER' AND c.data_precision IS NOT NULL THEN '(' || c.data_precision || ',' || c.data_scale || ')' END AS data_type,
+       CASE c.nullable WHEN 'Y' THEN 'YES' ELSE 'NO' END AS is_nullable, NULL AS column_default,
+       (SELECT LISTAGG(DECODE(k.constraint_type, 'P', 'PK', 'U', 'UQ', 'R', 'FK'), ',') FROM all_cons_columns cc
+          JOIN all_constraints k ON k.owner = cc.owner AND k.constraint_name = cc.constraint_name
+         WHERE cc.owner = c.owner AND cc.table_name = c.table_name AND cc.column_name = c.column_name AND k.constraint_type IN ('P','U','R')) AS constraint_type,
+       NULL AS ref_schema, NULL AS foreign_table_name, NULL AS foreign_column_name, cm.comments AS description
+FROM all_tab_columns c JOIN all_tables t ON t.owner = c.owner AND t.table_name = c.table_name
+LEFT JOIN all_tab_comments tc ON tc.owner = c.owner AND tc.table_name = c.table_name
+LEFT JOIN all_col_comments cm ON cm.owner = c.owner AND cm.table_name = c.table_name AND cm.column_name = c.column_name
+WHERE c.owner = :schema ORDER BY c.table_name, c.column_id;
+```
+Oracle foreign key targets: export them separately in the `legacy_fks.csv` shape from `all_constraints` / `all_cons_columns` (`r_constraint_name`).
+
 Stored procedures, functions and triggers often hold business rules the new app has to re-implement. If the DBA can export `pg_get_functiondef` output, keep it under `.dbmod/legacy/sources/` and read the relevant functions during domain modernization.
 
 ## 5. Re-ingesting
